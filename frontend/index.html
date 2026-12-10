@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClaimWise — Hospital Bill Assessment</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1>ClaimWise</h1>
+      <p>Insurance Claims Operations &amp; Hospital Bill Assessment</p>
+    </header>
+
+    <section class="card">
+      <h2>Hospital Bill Assessment</h2>
+      <form id="assess-form">
+        <label for="bill-file" class="file-label">Hospital Bill (PDF only, max 20 MB)</label>
+        <input id="bill-file" type="file" accept=".pdf,application/pdf" required />
+        <button id="submit-btn" type="submit">Assess Claim</button>
+      </form>
+
+      <p id="status-message" class="status hidden" role="status"></p>
+    </section>
+
+    <section id="result-section" class="card hidden">
+      <h2>ClaimWise Assessment</h2>
+      <pre id="assessment-output" class="assessment-box"></pre>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>Claims Management</h2>
+          <p class="section-subtitle">Register a new claim and track submitted claims.</p>
+        </div>
+      </div>
+
+      <div class="subsection">
+        <h3>Register New Claim</h3>
+        <form id="claim-form" class="claim-form" novalidate>
+          <div class="form-grid">
+            <div class="field">
+              <label for="patient-name">Patient Name *</label>
+              <input id="patient-name" name="patient_name" type="text" required />
+            </div>
+            <div class="field">
+              <label for="patient-id">Patient ID</label>
+              <input id="patient-id" name="patient_id" type="text" />
+            </div>
+            <div class="field">
+              <label for="policy-number">Policy Number *</label>
+              <input id="policy-number" name="policy_number" type="text" required />
+            </div>
+            <div class="field">
+              <label for="hospital-name">Hospital Name *</label>
+              <input id="hospital-name" name="hospital_name" type="text" required />
+            </div>
+            <div class="field">
+              <label for="admission-date">Admission Date</label>
+              <input id="admission-date" name="admission_date" type="date" />
+            </div>
+            <div class="field">
+              <label for="discharge-date">Discharge Date</label>
+              <input id="discharge-date" name="discharge_date" type="date" />
+            </div>
+            <div class="field">
+              <label for="diagnosis">Diagnosis</label>
+              <input id="diagnosis" name="diagnosis" type="text" />
+            </div>
+            <div class="field">
+              <label for="procedure">Procedure</label>
+              <input id="procedure" name="procedure" type="text" />
+            </div>
+            <div class="field">
+              <label for="claimed-amount">Claimed Amount *</label>
+              <input id="claimed-amount" name="claimed_amount" type="number" step="0.01" min="0.01" required />
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button id="register-claim-btn" type="submit">Submit Claim</button>
+          </div>
+        </form>
+        <p id="claim-form-status" class="status hidden" role="status"></p>
+      </div>
+
+      <hr class="divider" />
+
+      <div class="subsection">
+        <div class="list-toolbar">
+          <h3>Claims List</h3>
+          <div class="toolbar-controls">
+            <input
+              id="claims-search"
+              type="search"
+              placeholder="Search patient or claim ref..."
+              aria-label="Search claims"
+            />
+            <select id="claims-status-filter" aria-label="Filter by status">
+              <option value="all">All Statuses</option>
+              <option value="submitted">SUBMITTED</option>
+              <option value="under_review">UNDER REVIEW</option>
+              <option value="assessed">ASSESSED</option>
+              <option value="approved">APPROVED</option>
+              <option value="rejected">REJECTED</option>
+              <option value="info_requested">INFO REQUESTED</option>
+            </select>
+            <button id="refresh-claims-btn" type="button" class="btn-secondary">Refresh</button>
+          </div>
+        </div>
+
+        <p id="claims-list-status" class="status hidden" role="status"></p>
+
+        <div class="table-wrap">
+          <table class="claims-table">
+            <thead>
+              <tr>
+                <th>Claim Reference</th>
+                <th>Patient Name</th>
+                <th>Policy Number</th>
+                <th>Hospital</th>
+                <th class="num">Claimed Amount</th>
+                <th>Submitted</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="claims-table-body">
+              <tr>
+                <td colspan="7" class="empty-cell">Loading claims...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
