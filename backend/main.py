@@ -1,28 +1,113 @@
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
+import os
 from pathlib import Path
 import re
+import time
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, File, Form, Query, UploadFile
+import bcrypt
+from fastapi import Depends, FastAPI, File, Form, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from agentiqx_client import assess_hospital_bill
+from agentiqx_client import assess_hospital_bill_optimized
+from auth import (
+    JWT_COOKIE_NAME,
+    create_access_token,
+    get_current_user,
+    get_jwt_expire_minutes,
+    require_roles,
+    verify_password,
+)
+from db import close_db_pool, get_db_pool
+from resend_client import (
+    download_attachment_bytes,
+    fetch_received_email_attachments,
+    fetch_received_email_detail,
+    fetch_received_emails,
+    send_email,
+)
 from supabase_client import get_storage_bucket, get_supabase_client
 
 MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
-FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
-app = FastAPI(title="ClaimWise Backend")
+
+def is_cookie_secure() -> bool:
+    """Return whether the JWT cookie requires HTTPS (defaults to True for production)."""
+    raw = os.getenv("COOKIE_SECURE", "true").strip().lower()
+    return raw not in ("false", "0", "no", "off")
+
+
+LOGIN_FAILED_ATTEMPTS: dict[str, list[float]] = {}
+
+
+def get_login_rate_limit_config() -> tuple[int, int]:
+    """Return (max_attempts, window_seconds) for login brute-force protection."""
+    try:
+        max_attempts = int(os.getenv("LOGIN_MAX_ATTEMPTS", "5").strip())
+    except ValueError:
+        max_attempts = 5
+    try:
+        window_seconds = int(os.getenv("LOGIN_WINDOW_SECONDS", "300").strip())
+    except ValueError:
+        window_seconds = 300
+    return max(1, max_attempts), max(1, window_seconds)
+
+
+def get_login_rate_limit_key(request: Request, email: str) -> str:
+    """Build a rate-limit key from client IP and normalized email."""
+    client_ip = request.client.host if request.client else "unknown"
+    return f"{client_ip}:{email.strip().lower()}"
+
+
+def prune_login_attempts(key: str, now: float, window_seconds: int) -> list[float]:
+    """Drop timestamps outside the active rate-limit window."""
+    cutoff = now - window_seconds
+    recent = [ts for ts in LOGIN_FAILED_ATTEMPTS.get(key, []) if ts > cutoff]
+    if recent:
+        LOGIN_FAILED_ATTEMPTS[key] = recent
+    else:
+        LOGIN_FAILED_ATTEMPTS.pop(key, None)
+    return recent
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Manage application startup and shutdown resources."""
+    yield
+    await close_db_pool()
+
+
+app = FastAPI(title="ClaimWise Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["GET", "POST"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+class LoginRequest(BaseModel):
+    """Credentials payload for operator login."""
+
+    email: str = Field(..., min_length=3)
+    password: str = Field(..., min_length=1)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not cleaned or "@" not in cleaned:
+            raise ValueError("A valid email address is required.")
+        return cleaned
 
 
 def validate_pdf(file: UploadFile, pdf_bytes: bytes) -> str:
@@ -56,8 +141,236 @@ def health_check() -> dict:
     }
 
 
+@app.post("/api/auth/login")
+async def login(payload: LoginRequest, request: Request, response: Response):
+    """Authenticate an operator against PostgreSQL (session pooler) and issue a JWT."""
+    max_attempts, window_seconds = get_login_rate_limit_config()
+    rate_key = get_login_rate_limit_key(request, payload.email)
+    now = time.monotonic()
+    recent_attempts = prune_login_attempts(rate_key, now, window_seconds)
+    if len(recent_attempts) >= max_attempts:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "status": "error",
+                "message": "Too many failed login attempts. Please try again later.",
+            },
+        )
+
+    try:
+        pool = await get_db_pool()
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": str(exc)},
+        )
+
+    async with pool.acquire() as conn:
+        user = await conn.fetchrow(
+            """
+            SELECT id, email, full_name, password_hash, role,
+                   employment_type, department, expires_at, approval_status, is_active
+            FROM users
+            WHERE lower(email) = $1
+            LIMIT 1
+            """,
+            payload.email,
+        )
+        if not user or not verify_password(payload.password, user["password_hash"]):
+            LOGIN_FAILED_ATTEMPTS.setdefault(rate_key, []).append(time.monotonic())
+            return JSONResponse(
+                status_code=401,
+                content={"status": "error", "message": "Invalid email or password."},
+            )
+
+        if user["approval_status"] != "approved":
+            return JSONResponse(
+                status_code=403,
+                content={"status": "error", "message": "Account is pending admin approval."},
+            )
+
+        if not user["is_active"]:
+            return JSONResponse(
+                status_code=403,
+                content={"status": "error", "message": "Account is disabled."},
+            )
+
+        if user["expires_at"] and user["expires_at"] <= datetime.now(timezone.utc):
+            return JSONResponse(
+                status_code=403,
+                content={"status": "error", "message": "Account access has expired."},
+            )
+
+        await conn.execute(
+            "UPDATE users SET last_login_at = now() WHERE id = $1",
+            user["id"],
+        )
+
+    LOGIN_FAILED_ATTEMPTS.pop(rate_key, None)
+
+    user_data = {
+        "id": str(user["id"]),
+        "email": user["email"],
+        "full_name": user["full_name"],
+        "role": user["role"],
+        "employment_type": user["employment_type"],
+        "department": user["department"] or "",
+    }
+    token = create_access_token(user_data)
+    max_age = get_jwt_expire_minutes() * 60
+    response.set_cookie(
+        key=JWT_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_cookie_secure(),
+        path="/",
+        max_age=max_age,
+    )
+    return {
+        "status": "success",
+        "access_token": token,
+        "token_type": "bearer",
+        "user": user_data,
+    }
+
+
+@app.get("/api/auth/me")
+def get_me(current_user: dict = Depends(get_current_user)):
+    """Return the currently authenticated user's profile from the JWT."""
+    return {"status": "success", "user": current_user}
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response):
+    """Clear the JWT session cookie."""
+    response.delete_cookie(
+        key=JWT_COOKIE_NAME,
+        path="/",
+        samesite="lax",
+        secure=is_cookie_secure(),
+    )
+    return {"status": "success", "message": "Signed out."}
+
+
+async def assess_and_forward_pdf(
+    pdf_bytes: bytes,
+    filename: str,
+    *,
+    claim_id: str | None = None,
+    actor_email: str = "system@claimwise.com",
+    patient_hint: str | None = None,
+) -> tuple[str, dict, str | None, str | None]:
+    """Run AgentiQX + arithmetic optimizer on a PDF and forward the claim to Human Reviews."""
+    assessment, structured_assessment = await assess_hospital_bill_optimized(
+        pdf_bytes, filename
+    )
+
+    forwarded_claim_id: str | None = None
+    forwarded_claim_ref: str | None = None
+    clean_claim_id = claim_id.strip() if claim_id and claim_id.strip() else ""
+
+    try:
+        client = get_supabase_client()
+
+        if not clean_claim_id:
+            base_title = (
+                patient_hint
+                or Path(filename).stem.replace("_", " ").replace("-", " ").strip()
+            )
+            claim_ref = generate_claim_reference()
+            new_claim_res = (
+                client.table("claims")
+                .insert(
+                    {
+                        "claim_reference": claim_ref,
+                        "patient_name": base_title[:80] or "Hospital Bill Patient",
+                        "hospital_name": "Pending Verification",
+                        "claimed_amount": 0,
+                        "status": "assessed",
+                    }
+                )
+                .execute()
+            )
+            if new_claim_res.data:
+                clean_claim_id = str(new_claim_res.data[0]["id"])
+                forwarded_claim_ref = claim_ref
+        else:
+            UUID(clean_claim_id)
+            upd = (
+                client.table("claims")
+                .update({"status": "assessed"})
+                .eq("id", clean_claim_id)
+                .execute()
+            )
+            if upd.data:
+                forwarded_claim_ref = upd.data[0].get("claim_reference")
+
+        if clean_claim_id:
+            score_val = structured_assessment.get("eligibility_score")
+            readiness_pct = (
+                round(float(score_val) * 10, 2)
+                if isinstance(score_val, (int, float))
+                else None
+            )
+            client.table("claim_assessments").insert(
+                {
+                    "claim_id": clean_claim_id,
+                    "ai_response": {
+                        "raw_text": assessment,
+                        "structured": structured_assessment,
+                    },
+                    "financial_summary": structured_assessment.get(
+                        "financial_calculations", {}
+                    ),
+                    "readiness_score": readiness_pct,
+                    "recommendation": structured_assessment.get(
+                        "ai_recommendation", ""
+                    ),
+                }
+            ).execute()
+
+            client.table("claim_activity").insert(
+                {
+                    "claim_id": clean_claim_id,
+                    "activity_type": "assessment_completed",
+                    "description": f"AI hospital bill assessment completed for {filename} ({actor_email}) and forwarded to Human Review.",
+                }
+            ).execute()
+
+            try:
+                bucket = get_storage_bucket()
+                safe_name = sanitize_filename(filename)
+                storage_path = f"{clean_claim_id}/hospital_bill/{uuid4().hex}_{safe_name}"
+                client.storage.from_(bucket).upload(
+                    path=storage_path,
+                    file=pdf_bytes,
+                    file_options={"content-type": "application/pdf"},
+                )
+                client.table("claim_documents").insert(
+                    {
+                        "claim_id": clean_claim_id,
+                        "document_name": filename,
+                        "document_type": "hospital_bill",
+                        "storage_path": storage_path,
+                    }
+                ).execute()
+            except Exception as storage_exc:
+                print(f"[assess] Warning: PDF storage upload failed: {storage_exc}")
+
+            forwarded_claim_id = clean_claim_id
+    except Exception as db_exc:
+        print(f"[assess] Warning: Failed to forward claim to review queue: {db_exc}")
+
+    return assessment, structured_assessment, forwarded_claim_id, forwarded_claim_ref
+
+
 @app.post("/api/assess")
-async def assess_claim(file: UploadFile = File(...)):
+async def assess_claim(
+    file: UploadFile = File(...),
+    claim_id: str | None = Form(default=None),
+    current_user: dict = Depends(require_roles("admin", "employee")),
+):
     """Accept a hospital bill PDF, send it to AgentiQX, and return the assessment."""
     try:
         pdf_bytes = await file.read()
@@ -71,7 +384,17 @@ async def assess_claim(file: UploadFile = File(...)):
         await file.close()
 
     try:
-        assessment = await assess_hospital_bill(pdf_bytes, filename)
+        (
+            assessment,
+            structured_assessment,
+            forwarded_claim_id,
+            forwarded_claim_ref,
+        ) = await assess_and_forward_pdf(
+            pdf_bytes,
+            filename,
+            claim_id=claim_id,
+            actor_email=current_user["email"],
+        )
     except RuntimeError as exc:
         return JSONResponse(
             status_code=502,
@@ -80,8 +403,15 @@ async def assess_claim(file: UploadFile = File(...)):
 
     return {
         "status": "success",
-        "message": "Claim assessment completed",
+        "message": (
+            "Claim assessment completed and forwarded to Human Reviews."
+            if forwarded_claim_id
+            else "Claim assessment completed"
+        ),
         "assessment": assessment,
+        "structured_assessment": structured_assessment,
+        "forwarded_claim_id": forwarded_claim_id,
+        "forwarded_claim_reference": forwarded_claim_ref,
     }
 
 
@@ -163,7 +493,10 @@ def format_claim_record(row: dict) -> dict:
 
 
 @app.post("/api/claims", status_code=201)
-def register_claim(payload: ClaimCreate):
+def register_claim(
+    payload: ClaimCreate,
+    current_user: dict = Depends(require_roles("admin", "employee")),
+):
     """Register a new claim in Supabase after verifying the policy exists."""
     try:
         client = get_supabase_client()
@@ -228,6 +561,7 @@ def register_claim(payload: ClaimCreate):
 def list_claims(
     status: str | None = Query(default=None),
     search: str | None = Query(default=None),
+    current_user: dict = Depends(get_current_user),
 ):
     """List saved claims with optional status filter and search."""
     try:
@@ -265,7 +599,10 @@ def list_claims(
 
 
 @app.get("/api/claims/{claim_id}")
-def get_claim(claim_id: str):
+def get_claim(
+    claim_id: str,
+    current_user: dict = Depends(get_current_user),
+):
     """Return full details for a single claim by UUID."""
     try:
         UUID(claim_id)
@@ -324,6 +661,7 @@ async def upload_claim_documents(
     claim_id: str,
     files: list[UploadFile] = File(...),
     document_type: str = Form(default="hospital_bill"),
+    current_user: dict = Depends(require_roles("admin", "employee")),
 ):
     """Validate and upload one or more PDF documents for an existing claim."""
     try:
@@ -422,7 +760,10 @@ async def upload_claim_documents(
 
 
 @app.get("/api/claims/{claim_id}/documents")
-def list_claim_documents(claim_id: str):
+def list_claim_documents(
+    claim_id: str,
+    current_user: dict = Depends(get_current_user),
+):
     """List all uploaded document metadata records for a claim."""
     try:
         UUID(claim_id)
@@ -466,6 +807,7 @@ def list_claim_documents(claim_id: str):
 def get_document_signed_url(
     document_id: str,
     expires_in: int = Query(default=300, ge=60, le=3600),
+    current_user: dict = Depends(get_current_user),
 ):
     """Generate a short-lived signed URL for a private claim document."""
     try:
@@ -522,5 +864,1438 @@ def get_document_signed_url(
     }
 
 
-if FRONTEND_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+class PolicyCreate(BaseModel):
+    """Payload for creating a new insurance policy."""
+
+    policy_number: str = Field(..., min_length=2)
+    insurer: str = Field(..., min_length=2)
+    product_name: str = Field(..., min_length=2)
+    start_date: date
+    end_date: date
+    sum_insured: float = Field(..., ge=0)
+
+    @field_validator("policy_number", "insurer", "product_name")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be empty.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_dates(self) -> "PolicyCreate":
+        if self.end_date < self.start_date:
+            raise ValueError("End date cannot be earlier than start date.")
+        return self
+
+
+@app.get("/api/policies")
+def list_policies(
+    search: str | None = Query(default=None),
+    insurer: str | None = Query(default=None),
+    current_user: dict = Depends(get_current_user),
+):
+    """List insurance policies from Supabase."""
+    try:
+        client = get_supabase_client()
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": str(exc)},
+        )
+
+    query = client.table("policies").select("*").order("created_at", desc=True)
+    if insurer and insurer.strip().lower() != "all":
+        query = query.eq("insurer", insurer.strip())
+    if search and search.strip():
+        term = search.strip().replace(",", " ").replace("(", " ").replace(")", " ")
+        query = query.or_(
+            f"policy_number.ilike.%{term}%,insurer.ilike.%{term}%,product_name.ilike.%{term}%"
+        )
+
+    result = query.execute()
+    return {"status": "success", "policies": result.data or []}
+
+
+@app.post("/api/policies", status_code=201)
+def create_policy(
+    payload: PolicyCreate,
+    current_user: dict = Depends(require_roles("admin")),
+):
+    """Create a new policy record in Supabase."""
+    try:
+        client = get_supabase_client()
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": str(exc)},
+        )
+
+    existing = (
+        client.table("policies")
+        .select("id")
+        .eq("policy_number", payload.policy_number)
+        .limit(1)
+        .execute()
+    )
+    if existing.data:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": f"Policy '{payload.policy_number}' already exists.",
+            },
+        )
+
+    res = (
+        client.table("policies")
+        .insert(
+            {
+                "policy_number": payload.policy_number,
+                "insurer": payload.insurer,
+                "product_name": payload.product_name,
+                "start_date": payload.start_date.isoformat(),
+                "end_date": payload.end_date.isoformat(),
+                "sum_insured": payload.sum_insured,
+            }
+        )
+        .execute()
+    )
+    if not res.data:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": "Failed to save policy."},
+        )
+    return {
+        "status": "success",
+        "message": "Policy created successfully.",
+        "policy": res.data[0],
+    }
+
+
+VALID_REVIEW_DECISIONS = {"approved", "rejected", "partial", "info_requested"}
+
+
+class ReviewCreate(BaseModel):
+    """Payload for persisting a human adjudication decision."""
+
+    final_decision: str
+    comments: str | None = None
+    reviewer_name: str | None = None
+
+    @field_validator("final_decision")
+    @classmethod
+    def validate_decision(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_REVIEW_DECISIONS:
+            raise ValueError(
+                f"Invalid decision '{value}'. Must be one of: {', '.join(sorted(VALID_REVIEW_DECISIONS))}."
+            )
+        return cleaned
+
+
+@app.get("/api/claims/{claim_id}/reviews")
+def list_claim_reviews(
+    claim_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Return human review decisions for a claim."""
+    try:
+        UUID(claim_id)
+        client = get_supabase_client()
+    except ValueError:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Claim not found."}
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    res = (
+        client.table("claim_reviews")
+        .select("*")
+        .eq("claim_id", claim_id)
+        .order("decision_date", desc=True)
+        .execute()
+    )
+    return {"status": "success", "reviews": res.data or []}
+
+
+@app.post("/api/claims/{claim_id}/reviews", status_code=201)
+def create_claim_review(
+    claim_id: str,
+    payload: ReviewCreate,
+    current_user: dict = Depends(require_roles("admin", "reviewer")),
+):
+    """Persist a human review decision and update the claim status."""
+    try:
+        UUID(claim_id)
+        client = get_supabase_client()
+    except ValueError:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Claim not found."}
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    claim_check = (
+        client.table("claims").select("id, claim_reference").eq("id", claim_id).limit(1).execute()
+    )
+    if not claim_check.data:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Claim not found."}
+        )
+
+    reviewer_name = (
+        (payload.reviewer_name or "").strip()
+        or current_user.get("full_name")
+        or current_user["email"]
+    )
+    review_res = (
+        client.table("claim_reviews")
+        .insert(
+            {
+                "claim_id": claim_id,
+                "reviewer_name": reviewer_name,
+                "final_decision": payload.final_decision,
+                "comments": (payload.comments or "").strip() or None,
+            }
+        )
+        .execute()
+    )
+    if not review_res.data:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": "Failed to save review."},
+        )
+
+    next_status = (
+        "approved"
+        if payload.final_decision in ("approved", "partial")
+        else payload.final_decision
+    )
+    client.table("claims").update({"status": next_status}).eq("id", claim_id).execute()
+
+    note_suffix = f" Note: {payload.comments.strip()}" if payload.comments and payload.comments.strip() else ""
+    client.table("claim_activity").insert(
+        {
+            "claim_id": claim_id,
+            "activity_type": "human_review",
+            "description": f"Reviewer {reviewer_name} recorded decision '{payload.final_decision}'.{note_suffix}",
+        }
+    ).execute()
+
+    return {
+        "status": "success",
+        "message": "Review decision saved.",
+        "review": review_res.data[0],
+        "claim_status": next_status,
+    }
+
+
+class ActivityCreate(BaseModel):
+    """Payload for logging a claim activity or internal communication note."""
+
+    activity_type: str = Field(default="note", min_length=1)
+    description: str = Field(..., min_length=1)
+
+
+@app.get("/api/claims/{claim_id}/activity")
+def list_claim_activity(
+    claim_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Return activity log entries for a claim."""
+    try:
+        UUID(claim_id)
+        client = get_supabase_client()
+    except ValueError:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Claim not found."}
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    res = (
+        client.table("claim_activity")
+        .select("*")
+        .eq("claim_id", claim_id)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return {"status": "success", "activity": res.data or []}
+
+
+@app.post("/api/claims/{claim_id}/activity", status_code=201)
+def create_claim_activity(
+    claim_id: str,
+    payload: ActivityCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    """Persist an activity or internal communication note for a claim."""
+    try:
+        UUID(claim_id)
+        client = get_supabase_client()
+    except ValueError:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Claim not found."}
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    res = (
+        client.table("claim_activity")
+        .insert(
+            {
+                "claim_id": claim_id,
+                "activity_type": payload.activity_type.strip(),
+                "description": payload.description.strip(),
+            }
+        )
+        .execute()
+    )
+    if not res.data:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": "Failed to log activity."},
+        )
+    return {"status": "success", "activity": res.data[0]}
+
+
+@app.get("/api/claims/{claim_id}/assessments")
+def list_claim_assessments(
+    claim_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Return saved AI assessments for a claim."""
+    try:
+        UUID(claim_id)
+        client = get_supabase_client()
+    except ValueError:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Claim not found."}
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    res = (
+        client.table("claim_assessments")
+        .select("*")
+        .eq("claim_id", claim_id)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return {"status": "success", "assessments": res.data or []}
+
+
+class CommunicationSendRequest(BaseModel):
+    """Payload for sending an email via Resend and logging it to PostgreSQL."""
+
+    recipient_email: str = Field(..., min_length=3)
+    customer_name: str | None = None
+    claim_reference: str | None = None
+    subject: str = Field(..., min_length=1)
+    body: str = Field(..., min_length=1)
+    category: str = Field(default="Status Enquiry")
+
+    @field_validator("recipient_email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        cleaned = value.strip()
+        if "@" not in cleaned:
+            raise ValueError("A valid recipient email address is required.")
+        return cleaned
+
+
+@app.get("/api/communications")
+async def list_communications(
+    category: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    current_user: dict = Depends(get_current_user),
+):
+    """Sync received emails from Resend and list all communications from PostgreSQL."""
+    try:
+        pool = await get_db_pool()
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    # Best-effort sync of inbound emails from Resend Receiving API
+    try:
+        received = await fetch_received_emails()
+    except Exception:
+        received = []
+
+    new_comm_ids_to_process: list[str] = []
+    async with pool.acquire() as conn:
+        for mail in received:
+            mail_id = str(mail.get("id") or "").strip()
+            if not mail_id:
+                continue
+            exists = await conn.fetchval(
+                "SELECT 1 FROM claim_communications WHERE provider_message_id = $1 LIMIT 1",
+                mail_id,
+            )
+            if exists:
+                continue
+
+            sender = str(mail.get("from") or "unknown@sender").strip()
+            to_list = mail.get("to") or []
+            recipient = (
+                ", ".join(str(x).strip() for x in to_list if x)
+                if isinstance(to_list, list)
+                else str(to_list).strip()
+            ) or "claims@claimwise.com"
+            subj = str(mail.get("subject") or "").strip() or "(No Subject)"
+            attachments = mail.get("attachments") or []
+            att_names = [
+                str(a.get("filename"))
+                for a in attachments
+                if isinstance(a, dict) and a.get("filename")
+            ]
+            has_pdf = any(
+                isinstance(a, dict)
+                and (
+                    str(a.get("content_type", "")).lower() == "application/pdf"
+                    or str(a.get("filename", "")).lower().endswith(".pdf")
+                )
+                for a in attachments
+            )
+            body_text = (
+                f"Attachments: {', '.join(att_names)}"
+                if att_names
+                else "(Received via Resend)"
+            )
+
+            claim_id = None
+            ref_match = re.search(r"\bCLM-[A-Z0-9-]+\b", subj, re.IGNORECASE)
+            if ref_match:
+                claim_id = await conn.fetchval(
+                    "SELECT id FROM claims WHERE upper(claim_reference) = upper($1) LIMIT 1",
+                    ref_match.group(0),
+                )
+
+            inserted_id = await conn.fetchval(
+                """
+                INSERT INTO claim_communications (
+                    claim_id, channel, direction, sender_email, recipient_email,
+                    subject, message_text, provider, provider_message_id, delivery_status
+                )
+                VALUES ($1, 'email', 'inbound', $2, $3, $4, $5, 'resend', $6, 'received')
+                RETURNING id
+                """,
+                claim_id,
+                sender,
+                recipient,
+                subj,
+                body_text,
+                mail_id,
+            )
+            if inserted_id and has_pdf and not claim_id:
+                new_comm_ids_to_process.append(str(inserted_id))
+
+        rows = await conn.fetch(
+            """
+            SELECT cc.id, cc.claim_id, c.claim_reference, c.patient_name AS customer_name,
+                   cc.channel, cc.direction, cc.sender_email, cc.recipient_email,
+                   cc.subject, cc.message_text, cc.provider, cc.provider_message_id,
+                   cc.delivery_status, cc.created_at
+            FROM claim_communications cc
+            LEFT JOIN claims c ON c.id = cc.claim_id
+            ORDER BY cc.created_at DESC
+            LIMIT 200
+            """
+        )
+
+    items = []
+    q = (search or "").strip().lower()
+    cat_filter = (category or "").strip()
+    for r in rows:
+        item = {
+            "id": str(r["id"]),
+            "claim_id": str(r["claim_id"]) if r["claim_id"] else None,
+            "claim_reference": r["claim_reference"],
+            "recipient_email": r["recipient_email"] or "",
+            "sender_email": r["sender_email"] or "",
+            "customer_name": r["customer_name"],
+            "subject": r["subject"] or "",
+            "body": r["message_text"] or "",
+            "category": r["channel"] or "email",
+            "direction": r["direction"],
+            "processing_status": r["delivery_status"],
+            "provider_message_id": r["provider_message_id"],
+            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+        }
+        if cat_filter and cat_filter.lower() != "all" and item["category"] != cat_filter:
+            continue
+        if q:
+            haystack = " ".join(
+                filter(
+                    None,
+                    [
+                        item["recipient_email"],
+                        item["sender_email"],
+                        item["customer_name"],
+                        item["claim_reference"],
+                        item["subject"],
+                    ],
+                )
+            ).lower()
+            if q not in haystack:
+                continue
+        items.append(item)
+
+    for cid in new_comm_ids_to_process:
+        asyncio.create_task(process_inbound_communication_pipeline(cid))
+
+    return {"status": "success", "communications": items}
+
+
+PROCESSING_COMM_IDS: set[str] = set()
+
+
+async def process_inbound_communication_pipeline(
+    comm_id: str,
+    actor_email: str = "automation@claimwise.com",
+) -> dict | None:
+    """Download an inbound email's PDF attachment, run AgentiQX, and forward to Human Reviews."""
+    if comm_id in PROCESSING_COMM_IDS:
+        return None
+    PROCESSING_COMM_IDS.add(comm_id)
+
+    try:
+        pool = await get_db_pool()
+    except RuntimeError:
+        PROCESSING_COMM_IDS.discard(comm_id)
+        return None
+
+    try:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT id, claim_id, sender_email, subject, provider, provider_message_id, delivery_status
+                FROM claim_communications
+                WHERE id = $1
+                LIMIT 1
+                """,
+                comm_id,
+            )
+            if not row or not row["provider_message_id"]:
+                return None
+            if row["claim_id"]:
+                return {
+                    "claim_id": str(row["claim_id"]),
+                    "already_processed": True,
+                }
+
+        raw_atts = await fetch_received_email_attachments(row["provider_message_id"])
+        pdf_att = next(
+            (
+                a
+                for a in raw_atts
+                if isinstance(a, dict)
+                and a.get("download_url")
+                and (
+                    str(a.get("content_type", "")).lower() == "application/pdf"
+                    or str(a.get("filename", "")).lower().endswith(".pdf")
+                )
+            ),
+            None,
+        )
+        if not pdf_att:
+            raise RuntimeError("No PDF attachment found on this email.")
+
+        pdf_bytes = await download_attachment_bytes(str(pdf_att["download_url"]))
+        filename = str(pdf_att.get("filename") or "hospital_bill.pdf")
+        sender_hint = str(row["sender_email"] or "").split("@")[0].replace(".", " ").strip()
+        patient_hint = sender_hint or Path(filename).stem
+
+        (
+            _assessment,
+            structured_assessment,
+            forwarded_claim_id,
+            forwarded_claim_ref,
+        ) = await assess_and_forward_pdf(
+            pdf_bytes,
+            filename,
+            claim_id=str(row["claim_id"]) if row["claim_id"] else None,
+            actor_email=actor_email,
+            patient_hint=patient_hint,
+        )
+        if not forwarded_claim_id:
+            raise RuntimeError("Failed to create or forward claim to Human Reviews.")
+
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE claim_communications
+                SET claim_id = $1
+                WHERE id = $2
+                """,
+                forwarded_claim_id,
+                comm_id,
+            )
+
+        return {
+            "claim_id": forwarded_claim_id,
+            "claim_reference": forwarded_claim_ref,
+            "structured_assessment": structured_assessment,
+        }
+    finally:
+        PROCESSING_COMM_IDS.discard(comm_id)
+
+
+@app.post("/api/communications/{comm_id}/process")
+async def process_communication_endpoint(
+    comm_id: str,
+    current_user: dict = Depends(require_roles("admin", "employee")),
+):
+    """Run the AgentiQX pipeline on an inbound email's PDF and forward to Human Reviews."""
+    try:
+        UUID(comm_id)
+    except ValueError:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "message": "Communication not found."},
+        )
+
+    try:
+        result = await process_inbound_communication_pipeline(
+            comm_id, actor_email=current_user["email"]
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=502,
+            content={"status": "error", "message": str(exc)},
+        )
+
+    if not result:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "message": "Communication not found or missing Resend ID."},
+        )
+
+    return {
+        "status": "success",
+        "message": "Email PDF processed via AgentiQX and forwarded to Human Reviews.",
+        **result,
+    }
+
+
+@app.get("/api/communications/{comm_id}/detail")
+async def get_communication_detail(
+    comm_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Return full email body and attachment metadata (fetching from Resend if inbound)."""
+    try:
+        UUID(comm_id)
+        pool = await get_db_pool()
+    except ValueError:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Communication not found."}
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT id, provider, provider_message_id, direction, message_text
+            FROM claim_communications
+            WHERE id = $1
+            LIMIT 1
+            """,
+            comm_id,
+        )
+    if not row:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Communication not found."}
+        )
+
+    body_text = row["message_text"] or ""
+    attachments: list[dict] = []
+
+    if row["provider"] == "resend" and row["direction"] == "inbound" and row["provider_message_id"]:
+        mail_id = row["provider_message_id"]
+        detail = await fetch_received_email_detail(mail_id)
+        if detail:
+            raw_text = str(detail.get("text") or "").strip()
+            if raw_text:
+                body_text = raw_text
+        raw_atts = await fetch_received_email_attachments(mail_id)
+        for att in raw_atts:
+            if isinstance(att, dict) and att.get("id"):
+                attachments.append(
+                    {
+                        "id": str(att["id"]),
+                        "filename": str(att.get("filename") or "attachment.pdf"),
+                        "content_type": str(att.get("content_type") or "application/pdf"),
+                        "size": int(att.get("size") or 0),
+                    }
+                )
+
+    return {
+        "status": "success",
+        "body": body_text,
+        "attachments": attachments,
+    }
+
+
+@app.get("/api/communications/{comm_id}/attachments/{attachment_id}/view")
+async def view_communication_attachment(
+    comm_id: str,
+    attachment_id: str,
+    download: bool = Query(default=False),
+    current_user: dict = Depends(get_current_user),
+):
+    """Stream a Resend email attachment inline (for in-browser PDF viewing) or as download."""
+    try:
+        UUID(comm_id)
+        pool = await get_db_pool()
+    except ValueError:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Communication not found."}
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT provider, provider_message_id
+            FROM claim_communications
+            WHERE id = $1
+            LIMIT 1
+            """,
+            comm_id,
+        )
+    if not row or not row["provider_message_id"]:
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Attachment not found."}
+        )
+
+    raw_atts = await fetch_received_email_attachments(row["provider_message_id"])
+    target = next(
+        (a for a in raw_atts if isinstance(a, dict) and str(a.get("id")) == attachment_id),
+        None,
+    )
+    if not target or not target.get("download_url"):
+        return JSONResponse(
+            status_code=404, content={"status": "error", "message": "Attachment not found."}
+        )
+
+    try:
+        file_bytes = await download_attachment_bytes(str(target["download_url"]))
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=502, content={"status": "error", "message": str(exc)}
+        )
+
+    filename = sanitize_filename(str(target.get("filename") or "attachment.pdf"))
+    content_type = str(target.get("content_type") or "application/pdf")
+    disposition = "attachment" if download else "inline"
+    return Response(
+        content=file_bytes,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{filename}"',
+        },
+    )
+
+
+@app.post("/api/communications/send", status_code=201)
+async def send_communication(
+    payload: CommunicationSendRequest,
+    current_user: dict = Depends(require_roles("admin", "employee")),
+):
+    """Send a real email using Resend and store the record in PostgreSQL."""
+    try:
+        delivery = await send_email(
+            to_email=payload.recipient_email,
+            subject=payload.subject.strip(),
+            text_body=payload.body.strip(),
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=502, content={"status": "error", "message": str(exc)}
+        )
+
+    try:
+        pool = await get_db_pool()
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    claim_ref = (payload.claim_reference or "").strip() or None
+    claim_id = None
+    customer_name = (payload.customer_name or "").strip() or None
+    async with pool.acquire() as conn:
+        if claim_ref:
+            claim_row = await conn.fetchrow(
+                "SELECT id, patient_name FROM claims WHERE claim_reference = $1 LIMIT 1",
+                claim_ref,
+            )
+            if claim_row:
+                claim_id = claim_row["id"]
+                if not customer_name:
+                    customer_name = claim_row["patient_name"]
+
+        row = await conn.fetchrow(
+            """
+            INSERT INTO claim_communications (
+                claim_id, channel, direction, sender_email, recipient_email,
+                subject, message_text, provider, provider_message_id, delivery_status
+            )
+            VALUES ($1, 'email', 'outbound', $2, $3, $4, $5, 'resend', $6, 'sent')
+            RETURNING id, claim_id, channel, direction, sender_email, recipient_email,
+                      subject, message_text, provider, provider_message_id,
+                      delivery_status, created_at
+            """,
+            claim_id,
+            delivery["from_email"],
+            payload.recipient_email,
+            payload.subject.strip(),
+            payload.body.strip(),
+            delivery["provider_message_id"],
+        )
+
+        if claim_id:
+            await conn.execute(
+                """
+                INSERT INTO claim_activity (claim_id, activity_type, description)
+                VALUES ($1, 'email_sent', $2)
+                """,
+                claim_id,
+                f"Email sent to {payload.recipient_email}: {payload.subject.strip()}",
+            )
+
+    return {
+        "status": "success",
+        "message": "Email sent via Resend and logged.",
+        "communication": {
+            "id": str(row["id"]),
+            "claim_id": str(row["claim_id"]) if row["claim_id"] else None,
+            "claim_reference": claim_ref,
+            "recipient_email": row["recipient_email"],
+            "sender_email": row["sender_email"],
+            "customer_name": customer_name,
+            "subject": row["subject"],
+            "body": row["message_text"],
+            "category": row["channel"],
+            "direction": row["direction"],
+            "processing_status": row["delivery_status"],
+            "provider_message_id": row["provider_message_id"],
+            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        },
+    }
+
+
+VALID_ORG_ROLES = {"admin", "employee", "reviewer"}
+VALID_EMPLOYMENT_TYPES = {"permanent", "intern"}
+VALID_APPROVAL_STATUSES = {"pending", "approved", "rejected"}
+
+
+class UserCreate(BaseModel):
+    """Admin-only payload for creating an employee, reviewer, or admin user."""
+
+    email: str = Field(..., min_length=3)
+    full_name: str = Field(..., min_length=2)
+    password: str = Field(..., min_length=8)
+    role: str = Field(default="employee")
+    employment_type: str = Field(default="permanent")
+    department: str | None = None
+    expires_at: datetime | None = None
+    approval_status: str = Field(default="approved")
+    is_active: bool = True
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if "@" not in cleaned:
+            raise ValueError("A valid email address is required.")
+        return cleaned
+
+    @field_validator("role")
+    @classmethod
+    def validate_role(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_ORG_ROLES:
+            raise ValueError("Role must be one of: admin, employee, reviewer.")
+        return cleaned
+
+    @field_validator("employment_type")
+    @classmethod
+    def validate_emp_type(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_EMPLOYMENT_TYPES:
+            raise ValueError("employment_type must be 'permanent' or 'intern'.")
+        return cleaned
+
+    @field_validator("approval_status")
+    @classmethod
+    def validate_approval(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_APPROVAL_STATUSES:
+            raise ValueError("approval_status must be pending, approved, or rejected.")
+        return cleaned
+
+
+class UserUpdate(BaseModel):
+    """Admin-only payload for updating role, approval, activation, or expiry."""
+
+    role: str | None = None
+    employment_type: str | None = None
+    department: str | None = None
+    expires_at: datetime | None = None
+    approval_status: str | None = None
+    is_active: bool | None = None
+
+    @field_validator("role")
+    @classmethod
+    def validate_role(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_ORG_ROLES:
+            raise ValueError("Role must be one of: admin, employee, reviewer.")
+        return cleaned
+
+    @field_validator("employment_type")
+    @classmethod
+    def validate_emp_type(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_EMPLOYMENT_TYPES:
+            raise ValueError("employment_type must be 'permanent' or 'intern'.")
+        return cleaned
+
+    @field_validator("approval_status")
+    @classmethod
+    def validate_approval(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_APPROVAL_STATUSES:
+            raise ValueError("approval_status must be pending, approved, or rejected.")
+        return cleaned
+
+
+def _format_user_row(row) -> dict:
+    return {
+        "id": str(row["id"]),
+        "email": row["email"],
+        "full_name": row["full_name"],
+        "role": row["role"],
+        "employment_type": row["employment_type"],
+        "department": row["department"] or "",
+        "expires_at": row["expires_at"].isoformat() if row["expires_at"] else None,
+        "approval_status": row["approval_status"],
+        "is_active": bool(row["is_active"]),
+        "last_login_at": row["last_login_at"].isoformat() if row["last_login_at"] else None,
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+    }
+
+
+@app.get("/api/users")
+async def list_users(
+    current_user: dict = Depends(require_roles("admin")),
+):
+    """Admin-only: list all organization users."""
+    try:
+        pool = await get_db_pool()
+    except RuntimeError as exc:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, email, full_name, role, employment_type, department,
+                   expires_at, approval_status, is_active, last_login_at, created_at
+            FROM users
+            ORDER BY created_at DESC
+            """
+        )
+    return {"status": "success", "users": [_format_user_row(r) for r in rows]}
+
+
+@app.post("/api/users", status_code=201)
+async def create_user(
+    payload: UserCreate,
+    current_user: dict = Depends(require_roles("admin")),
+):
+    """Admin-only: create a new employee, reviewer, or admin account."""
+    try:
+        pool = await get_db_pool()
+    except RuntimeError as exc:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
+
+    pw_hash = bcrypt.hashpw(
+        payload.password.encode("utf-8"),
+        bcrypt.gensalt(rounds=12),
+    ).decode("utf-8")
+
+    async with pool.acquire() as conn:
+        existing = await conn.fetchval(
+            "SELECT 1 FROM users WHERE lower(email) = $1 LIMIT 1",
+            payload.email,
+        )
+        if existing:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": f"User '{payload.email}' already exists."},
+            )
+
+        row = await conn.fetchrow(
+            """
+            INSERT INTO users (
+                email, full_name, password_hash, role, employment_type,
+                department, expires_at, approval_status, is_active
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, email, full_name, role, employment_type, department,
+                      expires_at, approval_status, is_active, last_login_at, created_at
+            """,
+            payload.email,
+            payload.full_name.strip(),
+            pw_hash,
+            payload.role,
+            payload.employment_type,
+            (payload.department or "").strip() or None,
+            payload.expires_at,
+            payload.approval_status,
+            payload.is_active,
+        )
+
+    return {
+        "status": "success",
+        "message": "User created successfully.",
+        "user": _format_user_row(row),
+    }
+
+
+@app.patch("/api/users/{user_id}")
+async def update_user(
+    user_id: str,
+    payload: UserUpdate,
+    current_user: dict = Depends(require_roles("admin")),
+):
+    """Admin-only: update role, approval status, activation, department, or expiry."""
+    try:
+        UUID(user_id)
+        pool = await get_db_pool()
+    except ValueError:
+        return JSONResponse(status_code=404, content={"status": "error", "message": "User not found."})
+    except RuntimeError as exc:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
+
+    async with pool.acquire() as conn:
+        existing = await conn.fetchrow("SELECT * FROM users WHERE id = $1 LIMIT 1", user_id)
+        if not existing:
+            return JSONResponse(status_code=404, content={"status": "error", "message": "User not found."})
+
+        row = await conn.fetchrow(
+            """
+            UPDATE users
+            SET role = COALESCE($1, role),
+                employment_type = COALESCE($2, employment_type),
+                department = COALESCE($3, department),
+                expires_at = COALESCE($4, expires_at),
+                approval_status = COALESCE($5, approval_status),
+                is_active = COALESCE($6, is_active)
+            WHERE id = $7
+            RETURNING id, email, full_name, role, employment_type, department,
+                      expires_at, approval_status, is_active, last_login_at, created_at
+            """,
+            payload.role,
+            payload.employment_type,
+            payload.department.strip() if payload.department is not None else None,
+            payload.expires_at,
+            payload.approval_status,
+            payload.is_active,
+            user_id,
+        )
+
+    return {
+        "status": "success",
+        "message": "User updated successfully.",
+        "user": _format_user_row(row),
+    }
+
+
+@app.post("/api/communications/inbound", status_code=201)
+async def receive_inbound_communication(request: Request):
+    """Receive inbound email payloads from Resend or AgentiQX webhook and store in PostgreSQL."""
+    webhook_secret = os.getenv("INBOUND_WEBHOOK_SECRET", "").strip()
+    if webhook_secret:
+        provided = request.headers.get("x-webhook-secret", "").strip()
+        if provided != webhook_secret:
+            return JSONResponse(
+                status_code=401,
+                content={"status": "error", "message": "Invalid webhook secret."},
+            )
+
+    try:
+        raw = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "Invalid JSON payload."},
+        )
+
+    # Support both Resend { type: "email.received", data: {...} } and direct AgentiQX JSON
+    data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else raw
+    if not isinstance(data, dict):
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "Invalid payload object."},
+        )
+
+    sender_email = str(data.get("from") or data.get("sender_email") or "").strip()
+    to_raw = data.get("to") or data.get("recipient_email") or ""
+    if isinstance(to_raw, list):
+        recipient_email = ", ".join(str(x).strip() for x in to_raw if x)
+    else:
+        recipient_email = str(to_raw).strip()
+
+    subject = str(data.get("subject") or "(No Subject)").strip()
+    body_text = str(
+        data.get("text")
+        or data.get("body")
+        or data.get("message_text")
+        or data.get("html")
+        or ""
+    ).strip()
+    provider_id = str(data.get("email_id") or data.get("id") or data.get("provider_message_id") or "").strip() or None
+
+    if not sender_email and not subject and not body_text:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "Empty inbound email payload."},
+        )
+
+    # Try to link to a claim by explicit claim_reference or CLM-... pattern in subject/body
+    claim_ref = str(data.get("claim_reference") or "").strip() or None
+    if not claim_ref:
+        ref_match = re.search(r"\bCLM-[A-Z0-9-]+\b", f"{subject} {body_text}", re.IGNORECASE)
+        if ref_match:
+            claim_ref = ref_match.group(0).upper()
+
+    try:
+        pool = await get_db_pool()
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=500, content={"status": "error", "message": str(exc)}
+        )
+
+    claim_id = None
+    customer_name = None
+    async with pool.acquire() as conn:
+        if claim_ref:
+            claim_row = await conn.fetchrow(
+                "SELECT id, patient_name FROM claims WHERE upper(claim_reference) = upper($1) LIMIT 1",
+                claim_ref,
+            )
+            if claim_row:
+                claim_id = claim_row["id"]
+                customer_name = claim_row["patient_name"]
+
+        row = await conn.fetchrow(
+            """
+            INSERT INTO claim_communications (
+                claim_id, channel, direction, sender_email, recipient_email,
+                subject, message_text, provider, provider_message_id, delivery_status
+            )
+            VALUES ($1, 'email', 'inbound', $2, $3, $4, $5, 'resend', $6, 'received')
+            RETURNING id, claim_id, channel, direction, sender_email, recipient_email,
+                      subject, message_text, provider, provider_message_id,
+                      delivery_status, created_at
+            """,
+            claim_id,
+            sender_email or "unknown@sender",
+            recipient_email or "claims@claimwise.com",
+            subject,
+            body_text,
+            provider_id,
+        )
+
+        if claim_id:
+            await conn.execute(
+                """
+                INSERT INTO claim_activity (claim_id, activity_type, description)
+                VALUES ($1, 'email_received', $2)
+                """,
+                claim_id,
+                f"Inbound email received from {sender_email}: {subject}",
+            )
+
+    return {
+        "status": "success",
+        "message": "Inbound email recorded.",
+        "communication": {
+            "id": str(row["id"]),
+            "claim_id": str(row["claim_id"]) if row["claim_id"] else None,
+            "claim_reference": claim_ref,
+            "recipient_email": row["recipient_email"],
+            "sender_email": row["sender_email"],
+            "customer_name": customer_name,
+            "subject": row["subject"],
+            "body": row["message_text"],
+            "category": row["channel"],
+            "direction": row["direction"],
+            "processing_status": row["delivery_status"],
+            "provider_message_id": row["provider_message_id"],
+            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        },
+    }
+
+
+VALID_ORG_ROLES = {"admin", "employee", "reviewer"}
+VALID_EMPLOYMENT_TYPES = {"permanent", "intern"}
+VALID_APPROVAL_STATUSES = {"pending", "approved", "rejected"}
+
+
+class UserCreate(BaseModel):
+    """Admin-only payload for creating an employee, reviewer, or admin user."""
+
+    email: str = Field(..., min_length=3)
+    full_name: str = Field(..., min_length=2)
+    password: str = Field(..., min_length=8)
+    role: str = Field(default="employee")
+    employment_type: str = Field(default="permanent")
+    department: str | None = None
+    expires_at: datetime | None = None
+    approval_status: str = Field(default="approved")
+    is_active: bool = True
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if "@" not in cleaned:
+            raise ValueError("A valid email address is required.")
+        return cleaned
+
+    @field_validator("role")
+    @classmethod
+    def validate_role(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_ORG_ROLES:
+            raise ValueError("Role must be one of: admin, employee, reviewer.")
+        return cleaned
+
+    @field_validator("employment_type")
+    @classmethod
+    def validate_emp_type(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_EMPLOYMENT_TYPES:
+            raise ValueError("employment_type must be 'permanent' or 'intern'.")
+        return cleaned
+
+    @field_validator("approval_status")
+    @classmethod
+    def validate_approval(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_APPROVAL_STATUSES:
+            raise ValueError("approval_status must be pending, approved, or rejected.")
+        return cleaned
+
+
+class UserUpdate(BaseModel):
+    """Admin-only payload for updating role, approval, activation, or expiry."""
+
+    role: str | None = None
+    employment_type: str | None = None
+    department: str | None = None
+    expires_at: datetime | None = None
+    approval_status: str | None = None
+    is_active: bool | None = None
+
+    @field_validator("role")
+    @classmethod
+    def validate_role(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_ORG_ROLES:
+            raise ValueError("Role must be one of: admin, employee, reviewer.")
+        return cleaned
+
+    @field_validator("employment_type")
+    @classmethod
+    def validate_emp_type(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_EMPLOYMENT_TYPES:
+            raise ValueError("employment_type must be 'permanent' or 'intern'.")
+        return cleaned
+
+    @field_validator("approval_status")
+    @classmethod
+    def validate_approval(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_APPROVAL_STATUSES:
+            raise ValueError("approval_status must be pending, approved, or rejected.")
+        return cleaned
+
+
+def _format_user_row(row) -> dict:
+    return {
+        "id": str(row["id"]),
+        "email": row["email"],
+        "full_name": row["full_name"],
+        "role": row["role"],
+        "employment_type": row["employment_type"],
+        "department": row["department"] or "",
+        "expires_at": row["expires_at"].isoformat() if row["expires_at"] else None,
+        "approval_status": row["approval_status"],
+        "is_active": bool(row["is_active"]),
+        "last_login_at": row["last_login_at"].isoformat() if row["last_login_at"] else None,
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+    }
+
+
+@app.get("/api/users")
+async def list_users(
+    current_user: dict = Depends(require_roles("admin")),
+):
+    """Admin-only: list all organization users."""
+    try:
+        pool = await get_db_pool()
+    except RuntimeError as exc:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, email, full_name, role, employment_type, department,
+                   expires_at, approval_status, is_active, last_login_at, created_at
+            FROM users
+            ORDER BY created_at DESC
+            """
+        )
+    return {"status": "success", "users": [_format_user_row(r) for r in rows]}
+
+
+@app.post("/api/users", status_code=201)
+async def create_user(
+    payload: UserCreate,
+    current_user: dict = Depends(require_roles("admin")),
+):
+    """Admin-only: create a new employee, reviewer, or admin account."""
+    try:
+        pool = await get_db_pool()
+    except RuntimeError as exc:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
+
+    pw_hash = bcrypt.hashpw(
+        payload.password.encode("utf-8"),
+        bcrypt.gensalt(rounds=12),
+    ).decode("utf-8")
+
+    async with pool.acquire() as conn:
+        existing = await conn.fetchval(
+            "SELECT 1 FROM users WHERE lower(email) = $1 LIMIT 1",
+            payload.email,
+        )
+        if existing:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": f"User '{payload.email}' already exists."},
+            )
+
+        row = await conn.fetchrow(
+            """
+            INSERT INTO users (
+                email, full_name, password_hash, role, employment_type,
+                department, expires_at, approval_status, is_active
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, email, full_name, role, employment_type, department,
+                      expires_at, approval_status, is_active, last_login_at, created_at
+            """,
+            payload.email,
+            payload.full_name.strip(),
+            pw_hash,
+            payload.role,
+            payload.employment_type,
+            (payload.department or "").strip() or None,
+            payload.expires_at,
+            payload.approval_status,
+            payload.is_active,
+        )
+
+    return {
+        "status": "success",
+        "message": "User created successfully.",
+        "user": _format_user_row(row),
+    }
+
+
+@app.patch("/api/users/{user_id}")
+async def update_user(
+    user_id: str,
+    payload: UserUpdate,
+    current_user: dict = Depends(require_roles("admin")),
+):
+    """Admin-only: update role, approval status, activation, department, or expiry."""
+    try:
+        UUID(user_id)
+        pool = await get_db_pool()
+    except ValueError:
+        return JSONResponse(status_code=404, content={"status": "error", "message": "User not found."})
+    except RuntimeError as exc:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
+
+    async with pool.acquire() as conn:
+        existing = await conn.fetchrow("SELECT * FROM users WHERE id = $1 LIMIT 1", user_id)
+        if not existing:
+            return JSONResponse(status_code=404, content={"status": "error", "message": "User not found."})
+
+        row = await conn.fetchrow(
+            """
+            UPDATE users
+            SET role = COALESCE($1, role),
+                employment_type = COALESCE($2, employment_type),
+                department = COALESCE($3, department),
+                expires_at = COALESCE($4, expires_at),
+                approval_status = COALESCE($5, approval_status),
+                is_active = COALESCE($6, is_active)
+            WHERE id = $7
+            RETURNING id, email, full_name, role, employment_type, department,
+                      expires_at, approval_status, is_active, last_login_at, created_at
+            """,
+            payload.role,
+            payload.employment_type,
+            payload.department.strip() if payload.department is not None else None,
+            payload.expires_at,
+            payload.approval_status,
+            payload.is_active,
+            user_id,
+        )
+
+    return {
+        "status": "success",
+        "message": "User updated successfully.",
+        "user": _format_user_row(row),
+    }

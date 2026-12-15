@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -5,6 +6,8 @@ from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
+
+from assessment_optimizer import optimize_assessment
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -60,8 +63,10 @@ def extract_assessment(response_data: dict) -> str:
     return text
 
 
-async def assess_hospital_bill(pdf_bytes: bytes, filename: str) -> str:
-    """Send a hospital bill PDF to AgentiQX and return the ClaimWise assessment."""
+async def assess_hospital_bill_optimized(
+    pdf_bytes: bytes, filename: str
+) -> tuple[str, dict]:
+    """Send a hospital bill PDF to AgentiQX and return (corrected_text, structured_data)."""
     api_url, api_key = get_agentiqx_config()
     headers = {
         "Content-Type": "application/json",
@@ -69,20 +74,44 @@ async def assess_hospital_bill(pdf_bytes: bytes, filename: str) -> str:
     }
     payload = build_payload(pdf_bytes, filename)
 
-    try:
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-            response = await client.post(api_url, headers=headers, json=payload)
-    except httpx.TimeoutException as exc:
-        raise RuntimeError("AgentiQX request timed out.") from exc
-    except httpx.RequestError as exc:
-        raise RuntimeError("Could not reach the AgentiQX service.") from exc
+    response: httpx.Response | None = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+                response = await client.post(api_url, headers=headers, json=payload)
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("AgentiQX request timed out.") from exc
+        except httpx.RequestError as exc:
+            raise RuntimeError("Could not reach the AgentiQX service.") from exc
 
+        if response.status_code in (401, 502, 503, 504) and attempt == 0:
+            await asyncio.sleep(1.0)
+            continue
+        break
+
+    assert response is not None
     if response.status_code >= 400:
-        raise RuntimeError(f"AgentiQX request failed with status {response.status_code}.")
+        detail = ""
+        try:
+            err_json = response.json()
+            detail = str(err_json.get("detail") or err_json.get("message") or "").strip()
+        except ValueError:
+            detail = response.text.strip()
+        suffix = f" ({detail[:200]})" if detail else ""
+        raise RuntimeError(
+            f"AgentiQX request failed with status {response.status_code}.{suffix}"
+        )
 
     try:
         response_data = response.json()
     except ValueError as exc:
         raise RuntimeError("AgentiQX returned invalid JSON.") from exc
 
-    return extract_assessment(response_data)
+    raw_text = extract_assessment(response_data)
+    return optimize_assessment(raw_text)
+
+
+async def assess_hospital_bill(pdf_bytes: bytes, filename: str) -> str:
+    """Send a hospital bill PDF to AgentiQX and return the arithmetic-verified assessment."""
+    corrected_text, _ = await assess_hospital_bill_optimized(pdf_bytes, filename)
+    return corrected_text

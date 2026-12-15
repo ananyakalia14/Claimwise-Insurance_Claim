@@ -109,6 +109,48 @@ CREATE INDEX IF NOT EXISTS idx_claim_assessments_claim_id ON claim_assessments(c
 CREATE INDEX IF NOT EXISTS idx_claim_reviews_claim_id ON claim_reviews(claim_id);
 CREATE INDEX IF NOT EXISTS idx_claim_activity_claim_id ON claim_activity(claim_id);
 
+-- 7. Users (Application Login & Roles)
+CREATE TABLE IF NOT EXISTS users (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    email TEXT NOT NULL UNIQUE,
+    full_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'employee' CHECK (
+        role IN ('admin', 'employee', 'reviewer')
+    ),
+    employment_type TEXT NOT NULL DEFAULT 'permanent' CHECK (
+        employment_type IN ('permanent', 'intern')
+    ),
+    department TEXT,
+    expires_at TIMESTAMPTZ,
+    approval_status TEXT NOT NULL DEFAULT 'approved' CHECK (
+        approval_status IN ('pending', 'approved', 'rejected')
+    ),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    last_login_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+
+-- 8. Claim Communications (Resend Email Log)
+CREATE TABLE IF NOT EXISTS claim_communications (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    claim_id UUID REFERENCES claims(id) ON DELETE SET NULL,
+    channel TEXT NOT NULL DEFAULT 'email',
+    direction TEXT NOT NULL DEFAULT 'outbound' CHECK (direction IN ('outbound', 'inbound')),
+    sender_email TEXT,
+    recipient_email TEXT,
+    subject TEXT,
+    message_text TEXT,
+    provider TEXT NOT NULL DEFAULT 'resend',
+    provider_message_id TEXT,
+    delivery_status TEXT NOT NULL DEFAULT 'sent',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_claim_communications_claim_id ON claim_communications(claim_id);
+
 -- Enable Row Level Security (no unrestricted public policies)
 ALTER TABLE policies ENABLE ROW LEVEL SECURITY;
 ALTER TABLE claims ENABLE ROW LEVEL SECURITY;
@@ -116,3 +158,5 @@ ALTER TABLE claim_documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE claim_assessments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE claim_reviews ENABLE ROW LEVEL SECURITY;
 ALTER TABLE claim_activity ENABLE ROW LEVEL SECURITY;
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE claim_communications ENABLE ROW LEVEL SECURITY;

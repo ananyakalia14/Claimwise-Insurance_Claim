@@ -4,3 +4,6 @@ httpx
 python-dotenv
 python-multipart
 supabase
+asyncpg
+bcrypt
+PyJWT
