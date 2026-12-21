@@ -28,7 +28,12 @@ from resend_client import (
     fetch_received_email_attachments,
     fetch_received_email_detail,
     fetch_received_emails,
-    send_email,
+)
+from smtp_client import (
+    get_smtp_config,
+    render_decision_email_content,
+    send_smtp_email,
+    verify_smtp_connection,
 )
 from supabase_client import get_storage_bucket, get_supabase_client
 
@@ -1023,12 +1028,12 @@ def list_claim_reviews(
 
 
 @app.post("/api/claims/{claim_id}/reviews", status_code=201)
-def create_claim_review(
+async def create_claim_review(
     claim_id: str,
     payload: ReviewCreate,
     current_user: dict = Depends(require_roles("admin", "reviewer")),
 ):
-    """Persist a human review decision and update the claim status."""
+    """Persist a human review decision, update claim status, and notify customer via Gmail SMTP."""
     try:
         UUID(claim_id)
         client = get_supabase_client()
@@ -1042,13 +1047,21 @@ def create_claim_review(
         )
 
     claim_check = (
-        client.table("claims").select("id, claim_reference").eq("id", claim_id).limit(1).execute()
+        client.table("claims")
+        .select(
+            "id, claim_reference, patient_name, hospital_name, claimed_amount, "
+            "admission_date, discharge_date, policies(policy_number, insurer)"
+        )
+        .eq("id", claim_id)
+        .limit(1)
+        .execute()
     )
     if not claim_check.data:
         return JSONResponse(
             status_code=404, content={"status": "error", "message": "Claim not found."}
         )
 
+    claim_row = claim_check.data[0]
     reviewer_name = (
         (payload.reviewer_name or "").strip()
         or current_user.get("full_name")
@@ -1088,11 +1101,143 @@ def create_claim_review(
         }
     ).execute()
 
+    # Best-effort customer notification via Gmail SMTP (never duplicate a sent decision email)
+    email_notification: dict = {"status": "skipped", "reason": "No customer email found."}
+    try:
+        pool = await get_db_pool()
+        async with pool.acquire() as conn:
+            customer_email = await conn.fetchval(
+                """
+                SELECT sender_email
+                FROM claim_communications
+                WHERE claim_id = $1
+                  AND direction = 'inbound'
+                  AND sender_email IS NOT NULL
+                  AND sender_email <> ''
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                claim_id,
+            )
+
+            if customer_email:
+                policy_info = claim_row.get("policies")
+                if isinstance(policy_info, list):
+                    policy_info = policy_info[0] if policy_info else {}
+                elif not isinstance(policy_info, dict):
+                    policy_info = {}
+
+                subject, body, html_body = render_decision_email_content(
+                    payload.final_decision,
+                    claim_reference=str(claim_row.get("claim_reference") or claim_id),
+                    patient_name=claim_row.get("patient_name"),
+                    hospital_name=claim_row.get("hospital_name"),
+                    claimed_amount=claim_row.get("claimed_amount"),
+                    admission_date=claim_row.get("admission_date"),
+                    discharge_date=claim_row.get("discharge_date"),
+                    policy_number=policy_info.get("policy_number"),
+                    insurer=policy_info.get("insurer"),
+                )
+                already_sent = await conn.fetchval(
+                    """
+                    SELECT 1
+                    FROM claim_communications
+                    WHERE claim_id = $1
+                      AND direction = 'outbound'
+                      AND delivery_status = 'sent'
+                      AND subject = $2
+                    LIMIT 1
+                    """,
+                    claim_id,
+                    subject,
+                )
+                if already_sent:
+                    email_notification = {
+                        "status": "skipped",
+                        "reason": "Notification already sent for this decision.",
+                        "recipient_email": customer_email,
+                    }
+                else:
+                    try:
+                        delivery = await send_smtp_email(
+                            to_email=customer_email,
+                            subject=subject,
+                            text_body=body,
+                            html_body=html_body,
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO claim_communications (
+                                claim_id, channel, direction, sender_email, recipient_email,
+                                subject, message_text, provider, provider_message_id, delivery_status
+                            )
+                            VALUES ($1, 'email', 'outbound', $2, $3, $4, $5, 'gmail_smtp', $6, 'sent')
+                            """,
+                            claim_id,
+                            delivery["from_email"],
+                            customer_email,
+                            subject,
+                            body,
+                            delivery["provider_message_id"],
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO claim_activity (claim_id, activity_type, description)
+                            VALUES ($1, 'email_sent', $2)
+                            """,
+                            claim_id,
+                            f"Decision email ({payload.final_decision}) sent to {customer_email} via Gmail SMTP.",
+                        )
+                        email_notification = {
+                            "status": "sent",
+                            "recipient_email": customer_email,
+                            "provider": "gmail_smtp",
+                        }
+                    except RuntimeError as smtp_exc:
+                        sender_fallback = ""
+                        try:
+                            sender_fallback = get_smtp_config()["from_email"]
+                        except RuntimeError:
+                            sender_fallback = os.getenv("SMTP_FROM_EMAIL", "").strip() or "unknown@sender"
+                        await conn.execute(
+                            """
+                            INSERT INTO claim_communications (
+                                claim_id, channel, direction, sender_email, recipient_email,
+                                subject, message_text, provider, provider_message_id, delivery_status
+                            )
+                            VALUES ($1, 'email', 'outbound', $2, $3, $4, $5, 'gmail_smtp', NULL, 'failed')
+                            """,
+                            claim_id,
+                            sender_fallback,
+                            customer_email,
+                            subject,
+                            body,
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO claim_activity (claim_id, activity_type, description)
+                            VALUES ($1, 'email_failed', $2)
+                            """,
+                            claim_id,
+                            f"Failed to send decision email ({payload.final_decision}) to {customer_email}: {smtp_exc}",
+                        )
+                        email_notification = {
+                            "status": "failed",
+                            "recipient_email": customer_email,
+                            "error": str(smtp_exc),
+                        }
+    except Exception as notif_exc:
+        email_notification = {
+            "status": "failed",
+            "error": f"Notification lookup failed ({notif_exc.__class__.__name__}).",
+        }
+
     return {
         "status": "success",
         "message": "Review decision saved.",
         "review": review_res.data[0],
         "claim_status": next_status,
+        "email_notification": email_notification,
     }
 
 
@@ -1618,23 +1763,27 @@ async def view_communication_attachment(
     )
 
 
+@app.get("/api/communications/smtp-test")
+async def test_smtp_connectivity(
+    current_user: dict = Depends(require_roles("admin")),
+):
+    """Admin-only safe SMTP STARTTLS connectivity check (does not send an email)."""
+    try:
+        result = await verify_smtp_connection()
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=502,
+            content={"status": "error", "message": str(exc)},
+        )
+    return {"status": "success", "smtp": result}
+
+
 @app.post("/api/communications/send", status_code=201)
 async def send_communication(
     payload: CommunicationSendRequest,
     current_user: dict = Depends(require_roles("admin", "employee")),
 ):
-    """Send a real email using Resend and store the record in PostgreSQL."""
-    try:
-        delivery = await send_email(
-            to_email=payload.recipient_email,
-            subject=payload.subject.strip(),
-            text_body=payload.body.strip(),
-        )
-    except RuntimeError as exc:
-        return JSONResponse(
-            status_code=502, content={"status": "error", "message": str(exc)}
-        )
-
+    """Send an outbound email via Gmail SMTP (STARTTLS) and record status in PostgreSQL."""
     try:
         pool = await get_db_pool()
     except RuntimeError as exc:
@@ -1656,13 +1805,53 @@ async def send_communication(
                 if not customer_name:
                     customer_name = claim_row["patient_name"]
 
+    subject_clean = payload.subject.strip()
+    body_clean = payload.body.strip()
+
+    try:
+        delivery = await send_smtp_email(
+            to_email=payload.recipient_email,
+            subject=subject_clean,
+            text_body=body_clean,
+        )
+    except RuntimeError as exc:
+        sender_fallback = os.getenv("SMTP_FROM_EMAIL", "").strip() or "unknown@sender"
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO claim_communications (
+                    claim_id, channel, direction, sender_email, recipient_email,
+                    subject, message_text, provider, provider_message_id, delivery_status
+                )
+                VALUES ($1, 'email', 'outbound', $2, $3, $4, $5, 'gmail_smtp', NULL, 'failed')
+                """,
+                claim_id,
+                sender_fallback,
+                payload.recipient_email,
+                subject_clean,
+                body_clean,
+            )
+            if claim_id:
+                await conn.execute(
+                    """
+                    INSERT INTO claim_activity (claim_id, activity_type, description)
+                    VALUES ($1, 'email_failed', $2)
+                    """,
+                    claim_id,
+                    f"Failed to send email to {payload.recipient_email}: {exc}",
+                )
+        return JSONResponse(
+            status_code=502, content={"status": "error", "message": str(exc)}
+        )
+
+    async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             INSERT INTO claim_communications (
                 claim_id, channel, direction, sender_email, recipient_email,
                 subject, message_text, provider, provider_message_id, delivery_status
             )
-            VALUES ($1, 'email', 'outbound', $2, $3, $4, $5, 'resend', $6, 'sent')
+            VALUES ($1, 'email', 'outbound', $2, $3, $4, $5, 'gmail_smtp', $6, 'sent')
             RETURNING id, claim_id, channel, direction, sender_email, recipient_email,
                       subject, message_text, provider, provider_message_id,
                       delivery_status, created_at
@@ -1670,8 +1859,8 @@ async def send_communication(
             claim_id,
             delivery["from_email"],
             payload.recipient_email,
-            payload.subject.strip(),
-            payload.body.strip(),
+            subject_clean,
+            body_clean,
             delivery["provider_message_id"],
         )
 
@@ -1682,12 +1871,12 @@ async def send_communication(
                 VALUES ($1, 'email_sent', $2)
                 """,
                 claim_id,
-                f"Email sent to {payload.recipient_email}: {payload.subject.strip()}",
+                f"Email sent to {payload.recipient_email}: {subject_clean}",
             )
 
     return {
         "status": "success",
-        "message": "Email sent via Resend and logged.",
+        "message": "Email sent via Gmail SMTP and logged.",
         "communication": {
             "id": str(row["id"]),
             "claim_id": str(row["claim_id"]) if row["claim_id"] else None,
