@@ -54,6 +54,7 @@ export function ReviewsWorkspace() {
     useState<AssessmentSummary | null>(null);
 
   const [comment, setComment] = useState("");
+  const [customerEmail, setCustomerEmail] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [actionNotice, setActionNotice] = useState<{
     text: string;
@@ -191,6 +192,7 @@ export function ReviewsWorkspace() {
           body: JSON.stringify({
             final_decision: decision,
             comments: comment.trim() || null,
+            customer_email: customerEmail.trim() || null,
           }),
         }
       );
@@ -203,9 +205,19 @@ export function ReviewsWorkspace() {
         return;
       }
 
+      const decisionLabel = decision.replaceAll("_", " ").toUpperCase();
+      const notification = data.email_notification;
+      let noticeText = `Decision (${decisionLabel}) saved to Supabase. `;
+      if (notification?.status === "sent") {
+        noticeText += `Email sent to ${notification.recipient_email}.`;
+      } else if (notification?.status === "failed") {
+        noticeText += `Email failed: ${notification.error || "check the backend email settings"}.`;
+      } else {
+        noticeText += `Email not sent: ${notification?.reason || "no customer email was found"}. Enter the customer email above and save the decision again to retry.`;
+      }
       setActionNotice({
-        text: `Decision (${decision.replaceAll("_", " ").toUpperCase()}) saved to Supabase.`,
-        type: "success",
+        text: noticeText,
+        type: notification?.status === "failed" ? "error" : "success",
       });
       setComment("");
       await loadClaims();
@@ -457,6 +469,21 @@ export function ReviewsWorkspace() {
                     ))}
                   </ul>
                 )}
+              </div>
+
+              <div className="cw-field">
+                <label htmlFor="customer-email">Customer email for decision notice</label>
+                <input
+                  id="customer-email"
+                  type="email"
+                  value={customerEmail}
+                  onChange={(e) => setCustomerEmail(e.target.value)}
+                  placeholder="customer@example.com"
+                  autoComplete="email"
+                />
+                <small>
+                  Used for this notice. If left blank, ClaimWise uses the latest inbound email linked to the claim.
+                </small>
               </div>
 
               <div className="cw-field">
