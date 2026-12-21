@@ -987,6 +987,17 @@ class ReviewCreate(BaseModel):
     final_decision: str
     comments: str | None = None
     reviewer_name: str | None = None
+    customer_email: str | None = None
+
+    @field_validator("customer_email")
+    @classmethod
+    def validate_customer_email(cls, value: str | None) -> str | None:
+        cleaned = (value or "").strip().lower()
+        if not cleaned:
+            return None
+        if "@" not in cleaned or "." not in cleaned.rsplit("@", 1)[-1]:
+            raise ValueError("Enter a valid customer email address.")
+        return cleaned
 
     @field_validator("final_decision")
     @classmethod
@@ -1106,7 +1117,7 @@ async def create_claim_review(
     try:
         pool = await get_db_pool()
         async with pool.acquire() as conn:
-            customer_email = await conn.fetchval(
+            linked_customer_email = await conn.fetchval(
                 """
                 SELECT sender_email
                 FROM claim_communications
@@ -1119,6 +1130,7 @@ async def create_claim_review(
                 """,
                 claim_id,
             )
+            customer_email = payload.customer_email or linked_customer_email
 
             if customer_email:
                 policy_info = claim_row.get("policies")
