@@ -220,6 +220,7 @@ export function ReviewsWorkspace() {
         type: notification?.status === "failed" ? "error" : "success",
       });
       setComment("");
+      setCustomerEmail("");
       await loadClaims();
       await loadClaimContext(selectedClaim.id);
     } catch {

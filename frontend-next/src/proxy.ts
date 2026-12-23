@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 const JWT_COOKIE_NAME = "claimwise_token";
-const PUBLIC_PATHS = ["/login"];
+const PUBLIC_PATHS = ["/", "/payment-result", "/login"];
 
 function base64UrlToBytes(input: string): Uint8Array {
   const padded = input.replace(/-/g, "+").replace(/_/g, "/") +
@@ -52,11 +52,12 @@ async function verifyJwtToken(token: string, secret: string): Promise<boolean> {
   }
 }
 
-export async function middleware(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   if (
     pathname.startsWith("/api/") ||
+    pathname.startsWith("/store-api/") ||
     pathname.startsWith("/_next/") ||
     pathname === "/favicon.ico" ||
     /\.(png|jpg|jpeg|svg|gif|webp|ico|css|js)$/i.test(pathname)
@@ -74,7 +75,7 @@ export async function middleware(request: NextRequest) {
   );
 
   if (isPublic) {
-    if (isAuthenticated) {
+    if (pathname === "/login" && isAuthenticated) {
       return NextResponse.redirect(new URL("/dashboard", request.url));
     }
     return NextResponse.next();

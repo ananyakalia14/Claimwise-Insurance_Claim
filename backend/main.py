@@ -1524,17 +1524,17 @@ PROCESSING_COMM_IDS: set[str] = set()
 async def process_inbound_communication_pipeline(
     comm_id: str,
     actor_email: str = "automation@claimwise.com",
-) -> dict | None:
+) -> dict:
     """Download an inbound email's PDF attachment, run AgentiQX, and forward to Human Reviews."""
     if comm_id in PROCESSING_COMM_IDS:
-        return None
+        return {"_error_status": 409, "_error_message": "This email is already being processed by AgentiQX. Please wait a moment and refresh."}
     PROCESSING_COMM_IDS.add(comm_id)
 
     try:
         pool = await get_db_pool()
-    except RuntimeError:
+    except RuntimeError as exc:
         PROCESSING_COMM_IDS.discard(comm_id)
-        return None
+        return {"_error_status": 500, "_error_message": str(exc)}
 
     try:
         async with pool.acquire() as conn:
@@ -1547,8 +1547,10 @@ async def process_inbound_communication_pipeline(
                 """,
                 comm_id,
             )
-            if not row or not row["provider_message_id"]:
-                return None
+            if not row:
+                return {"_error_status": 404, "_error_message": "Communication not found."}
+            if not row["provider_message_id"]:
+                return {"_error_status": 400, "_error_message": "Communication is missing a Resend message ID."}
             if row["claim_id"]:
                 return {
                     "claim_id": str(row["claim_id"]),
@@ -1636,10 +1638,10 @@ async def process_communication_endpoint(
             content={"status": "error", "message": str(exc)},
         )
 
-    if not result:
+    if "_error_status" in result:
         return JSONResponse(
-            status_code=404,
-            content={"status": "error", "message": "Communication not found or missing Resend ID."},
+            status_code=result["_error_status"],
+            content={"status": "error", "message": result["_error_message"]},
         )
 
     return {
@@ -1793,7 +1795,7 @@ async def test_smtp_connectivity(
 @app.post("/api/communications/send", status_code=201)
 async def send_communication(
     payload: CommunicationSendRequest,
-    current_user: dict = Depends(require_roles("admin", "employee")),
+    current_user: dict = Depends(require_roles("admin", "employee", "merchant")),
 ):
     """Send an outbound email via Gmail SMTP (STARTTLS) and record status in PostgreSQL."""
     try:
@@ -1907,7 +1909,7 @@ async def send_communication(
     }
 
 
-VALID_ORG_ROLES = {"admin", "employee", "reviewer"}
+VALID_ORG_ROLES = {"admin", "employee", "reviewer", "merchant"}
 VALID_EMPLOYMENT_TYPES = {"permanent", "intern"}
 VALID_APPROVAL_STATUSES = {"pending", "approved", "rejected"}
 
@@ -1938,7 +1940,7 @@ class UserCreate(BaseModel):
     def validate_role(cls, value: str) -> str:
         cleaned = value.strip().lower()
         if cleaned not in VALID_ORG_ROLES:
-            raise ValueError("Role must be one of: admin, employee, reviewer.")
+            raise ValueError("Role must be one of: admin, employee, reviewer, merchant.")
         return cleaned
 
     @field_validator("employment_type")
@@ -1975,7 +1977,7 @@ class UserUpdate(BaseModel):
             return None
         cleaned = value.strip().lower()
         if cleaned not in VALID_ORG_ROLES:
-            raise ValueError("Role must be one of: admin, employee, reviewer.")
+            raise ValueError("Role must be one of: admin, employee, reviewer, merchant.")
         return cleaned
 
     @field_validator("employment_type")
@@ -2268,7 +2270,7 @@ async def receive_inbound_communication(request: Request):
     }
 
 
-VALID_ORG_ROLES = {"admin", "employee", "reviewer"}
+VALID_ORG_ROLES = {"admin", "employee", "reviewer", "merchant"}
 VALID_EMPLOYMENT_TYPES = {"permanent", "intern"}
 VALID_APPROVAL_STATUSES = {"pending", "approved", "rejected"}
 
@@ -2299,7 +2301,7 @@ class UserCreate(BaseModel):
     def validate_role(cls, value: str) -> str:
         cleaned = value.strip().lower()
         if cleaned not in VALID_ORG_ROLES:
-            raise ValueError("Role must be one of: admin, employee, reviewer.")
+            raise ValueError("Role must be one of: admin, employee, reviewer, merchant.")
         return cleaned
 
     @field_validator("employment_type")
@@ -2336,7 +2338,7 @@ class UserUpdate(BaseModel):
             return None
         cleaned = value.strip().lower()
         if cleaned not in VALID_ORG_ROLES:
-            raise ValueError("Role must be one of: admin, employee, reviewer.")
+            raise ValueError("Role must be one of: admin, employee, reviewer, merchant.")
         return cleaned
 
     @field_validator("employment_type")

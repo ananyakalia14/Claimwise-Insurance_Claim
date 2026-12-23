@@ -60,6 +60,10 @@ def test_successful_login_clears_attempts():
         "full_name": "Admin",
         "password_hash": pw_hash,
         "role": "admin",
+        "employment_type": "permanent",
+        "department": "",
+        "expires_at": None,
+        "approval_status": "approved",
         "is_active": True,
     }
     pool = _mock_pool(user_row)

@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "ClaimWise — Insurance Claims & Hospital Bill Assessment",
+  title: "ClaimWise — Insurance cover and claims",
   description:
-    "ClaimWise insurance claims operations and hospital bill assessment workspace.",
+    "Explore ClaimWise health, life, and motor protection. Manage verified purchases and claims in one portal.",
 };
 
 export default function RootLayout({

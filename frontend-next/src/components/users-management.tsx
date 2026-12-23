@@ -9,7 +9,7 @@ interface OrgUser {
   id: string;
   email: string;
   full_name: string;
-  role: "admin" | "employee" | "reviewer";
+  role: "admin" | "employee" | "reviewer" | "merchant";
   employment_type: "permanent" | "intern";
   department: string;
   expires_at: string | null;
@@ -32,7 +32,7 @@ export function UsersManagement() {
   const [email, setEmail] = useState("");
   const [fullName, setFullName] = useState("");
   const [password, setPassword] = useState("");
-  const [role, setRole] = useState<"admin" | "employee" | "reviewer">("employee");
+  const [role, setRole] = useState<"admin" | "employee" | "reviewer" | "merchant">("employee");
   const [employmentType, setEmploymentType] = useState<"permanent" | "intern">(
     "permanent"
   );
@@ -63,7 +63,8 @@ export function UsersManagement() {
   }, []);
 
   useEffect(() => {
-    loadUsers();
+    const timer = window.setTimeout(() => { void loadUsers(); }, 0);
+    return () => window.clearTimeout(timer);
   }, [loadUsers]);
 
   async function handleCreateUser(e: React.FormEvent) {
@@ -213,11 +214,12 @@ export function UsersManagement() {
                 id="u-role"
                 value={role}
                 onChange={(e) =>
-                  setRole(e.target.value as "admin" | "employee" | "reviewer")
+                  setRole(e.target.value as "admin" | "employee" | "reviewer" | "merchant")
                 }
               >
                 <option value="employee">Employee</option>
                 <option value="reviewer">Reviewer</option>
+                <option value="merchant">Merchant</option>
                 <option value="admin">Admin</option>
               </select>
             </div>
@@ -314,6 +316,7 @@ export function UsersManagement() {
                         <option value="admin">admin</option>
                         <option value="employee">employee</option>
                         <option value="reviewer">reviewer</option>
+                        <option value="merchant">merchant</option>
                       </select>
                     </td>
                     <td>{u.employment_type}</td>
