@@ -54,7 +54,7 @@ export function ReviewsWorkspace() {
     useState<AssessmentSummary | null>(null);
 
   const [comment, setComment] = useState("");
-  const [recipientEmail, setRecipientEmail] = useState("");
+  const [customerEmail, setCustomerEmail] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [actionNotice, setActionNotice] = useState<{
     text: string;
@@ -192,7 +192,7 @@ export function ReviewsWorkspace() {
           body: JSON.stringify({
             final_decision: decision,
             comments: comment.trim() || null,
-            recipient_email: recipientEmail.trim() || null,
+            customer_email: customerEmail.trim() || null,
           }),
         }
       );
@@ -205,26 +205,22 @@ export function ReviewsWorkspace() {
         return;
       }
 
-      const notif = data.email_notification;
       const decisionLabel = decision.replaceAll("_", " ").toUpperCase();
-      if (notif?.status === "sent") {
-        setActionNotice({
-          text: `Decision (${decisionLabel}) saved and email sent to ${notif.recipient_email} via Gmail SMTP.`,
-          type: "success",
-        });
-      } else if (notif?.status === "failed") {
-        setActionNotice({
-          text: `Decision (${decisionLabel}) saved, but email failed: ${notif.error || "SMTP error"}`,
-          type: "error",
-        });
+      const notification = data.email_notification;
+      let noticeText = `Decision (${decisionLabel}) saved to Supabase. `;
+      if (notification?.status === "sent") {
+        noticeText += `Email sent to ${notification.recipient_email}.`;
+      } else if (notification?.status === "failed") {
+        noticeText += `Email failed: ${notification.error || "check the backend email settings"}.`;
       } else {
-        setActionNotice({
-          text: `Decision (${decisionLabel}) saved. Email skipped: ${notif?.reason || "No linked customer email."}`,
-          type: "success",
-        });
+        noticeText += `Email not sent: ${notification?.reason || "no customer email was found"}. Enter the customer email above and save the decision again to retry.`;
       }
+      setActionNotice({
+        text: noticeText,
+        type: notification?.status === "failed" ? "error" : "success",
+      });
       setComment("");
-      setRecipientEmail("");
+      setCustomerEmail("");
       await loadClaims();
       await loadClaimContext(selectedClaim.id);
     } catch {
@@ -477,16 +473,18 @@ export function ReviewsWorkspace() {
               </div>
 
               <div className="cw-field">
-                <label htmlFor="review-recipient-email">
-                  Customer Notification Email (optional override if no inbound email is linked)
-                </label>
+                <label htmlFor="customer-email">Customer email for decision notice</label>
                 <input
-                  id="review-recipient-email"
+                  id="customer-email"
                   type="email"
-                  value={recipientEmail}
-                  onChange={(e) => setRecipientEmail(e.target.value)}
+                  value={customerEmail}
+                  onChange={(e) => setCustomerEmail(e.target.value)}
                   placeholder="customer@example.com"
+                  autoComplete="email"
                 />
+                <small>
+                  Used for this notice. If left blank, ClaimWise uses the latest inbound email linked to the claim.
+                </small>
               </div>
 
               <div className="cw-field">

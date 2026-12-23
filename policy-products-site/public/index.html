@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f6f8f7" />
+    <meta name="description" content="Explore insurance products, manage policies, and follow claims with ClaimWise." />
+    <title>ClaimWise — insurance, all in one place</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script src="./app.js" defer></script>
+  </head>
+  <body>
+    <div class="notice"><span class="notice-mark">✦</span> One ClaimWise organization for products, policies, and claims</div>
+    <header class="site-header">
+      <a class="brand" href="#top" aria-label="ClaimWise home"><span class="brand-symbol">C</span><span>ClaimWise</span></a>
+      <nav aria-label="Main navigation"><a href="#products">Products</a><a href="#services">Services</a><a href="#how">How it works</a><a href="#help">Help</a></nav>
+      <a class="header-link" href="https://claimwise-portal.onrender.com/login">Customer portal <span>↗</span></a>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow"><span></span> YOUR INSURANCE JOURNEY, IN ONE PLACE</p>
+          <h1>From choosing cover<br />to <em>claim updates.</em></h1>
+          <p class="hero-text">Explore policy options, understand the details, and manage your insurance journey with ClaimWise. Products, policy information, and claims support belong to one connected organization.</p>
+          <a class="primary-button" href="#products">Explore products <span>↓</span></a>
+          <div class="hero-foot"><span class="mini-shield">✓</span><span>Explore</span><span class="dot">·</span><span>Manage</span><span class="dot">·</span><span>Get support</span></div>
+        </div>
+        <div class="hero-art" aria-label="Illustration of a person standing beneath a protective arch">
+          <div class="sun"></div><div class="arch arch-one"></div><div class="arch arch-two"></div>
+          <div class="orbit-label label-top"><span class="label-icon">✳</span> Products & policies</div>
+          <div class="orbit-label label-bottom"><span class="label-icon label-green">✓</span> Claims & support</div>
+          <div class="person"><div class="head"></div><div class="body"></div><div class="leg leg-left"></div><div class="leg leg-right"></div><div class="arm"></div></div>
+          <div class="ground"></div>
+          <span class="art-caption">One team, here for each step.</span>
+        </div>
+      </section>
+
+      <section class="products-section" id="products">
+        <div class="section-heading">
+          <div><p class="eyebrow">CLAIMWISE POLICY PRODUCTS</p><h2>Explore your options</h2></div>
+          <p>Browse illustrative product categories. Approved benefits, eligibility, exclusions, and pricing must be published before purchase.</p>
+        </div>
+        <div class="filter-row" role="group" aria-label="Filter product categories">
+          <button class="filter active" data-filter="all">All products <span>03</span></button>
+          <button class="filter" data-filter="health">Health</button>
+          <button class="filter" data-filter="life">Life</button>
+          <button class="filter" data-filter="motor">Motor</button>
+        </div>
+        <div class="product-grid" id="product-grid"></div>
+        <p class="prototype-note">Prototype only · product categories and descriptions are examples, not offers of insurance. Approved policy wording, prices, eligibility rules, insurer details, and documents are required before launch.</p>
+      </section>
+
+      <section class="services-section" id="services">
+        <div class="services-heading"><p class="eyebrow">THE CLAIMWISE EXPERIENCE</p><h2>More than a product page.</h2><p>Each part of your insurance journey connects back to ClaimWise.</p></div>
+        <div class="service-grid">
+          <article><span class="service-icon">◈</span><div class="service-label">01 · DISCOVER</div><h3>Policy products</h3><p>Review product information and compare options when approved details are available.</p><a href="#products">Browse categories <span>↗</span></a></article>
+          <article><span class="service-icon">↗</span><div class="service-label">02 · MANAGE</div><h3>Customer portal</h3><p>Access policy records, submit and follow claims, and review updates from the ClaimWise team.</p><a href="https://claimwise-portal.onrender.com/login">Open the portal <span>↗</span></a></article>
+          <article><span class="service-icon">▤</span><div class="service-label">03 · GET SUPPORT</div><h3>Documents & help</h3><p>Find policy documents, share claim evidence, and get help through one organization.</p><a href="#help">Contact ClaimWise <span>↗</span></a></article>
+        </div>
+      </section>
+
+      <section class="how-section" id="how">
+        <div class="how-intro"><p class="eyebrow">A CONNECTED JOURNEY</p><h2>Understand first.<br /><em>Move forward clearly.</em></h2></div>
+        <div class="steps">
+          <article><span class="step-number">01</span><h3>Explore</h3><p>See product information and details that matter before making a choice.</p></article>
+          <article><span class="step-number">02</span><h3>Apply & manage</h3><p>Continue into ClaimWise services as application and policy features become available.</p></article>
+          <article><span class="step-number">03</span><h3>Get claims support</h3><p>Use the customer portal to submit a claim and follow operational updates.</p></article>
+        </div>
+      </section>
+      <section class="help-band" id="help"><div><p class="eyebrow">CLAIMWISE SUPPORT</p><h2>Need help with a policy or claim?</h2></div><a href="https://claimwise-portal.onrender.com/login">Visit the customer portal <span>↗</span></a></section>
+    </main>
+    <footer><a class="brand" href="#top"><span class="brand-symbol">C</span><span>ClaimWise</span></a><p>One organization for policy products and claims support.</p><span>© 2026 ClaimWise · Prototype</span></footer>
+
+    <dialog id="product-dialog" aria-labelledby="dialog-title"><button class="dialog-close" aria-label="Close product details">×</button><p class="eyebrow" id="dialog-category"></p><h2 id="dialog-title"></h2><p id="dialog-description"></p><div class="detail-callout"><span>Before you apply</span><p>Benefits, premium, eligibility, exclusions, and insurer information will appear here from the approved product record.</p></div><button class="dialog-action" type="button">Application not open yet</button></dialog>
+  </body>
+</html>
+
