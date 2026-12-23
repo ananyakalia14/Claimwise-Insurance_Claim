@@ -13,6 +13,10 @@ interface PolicyRecord {
   start_date: string;
   end_date: string;
   sum_insured: number;
+  customer_name?: string | null;
+  customer_email?: string | null;
+  premium_amount?: number | null;
+  coverage_tier?: string | null;
   created_at?: string;
 }
 
@@ -75,7 +79,8 @@ export function PoliciesView() {
   }, []);
 
   useEffect(() => {
-    loadPolicies();
+    const timer = window.setTimeout(() => { void loadPolicies(); }, 0);
+    return () => window.clearTimeout(timer);
   }, [loadPolicies]);
 
   const insurers = useMemo(
@@ -93,7 +98,9 @@ export function PoliciesView() {
       return (
         p.policy_number.toLowerCase().includes(q) ||
         p.insurer.toLowerCase().includes(q) ||
-        p.product_name.toLowerCase().includes(q)
+        p.product_name.toLowerCase().includes(q) ||
+        (p.customer_name || "").toLowerCase().includes(q) ||
+        (p.customer_email || "").toLowerCase().includes(q)
       );
     });
   }, [policies, search, insurerFilter]);
@@ -303,14 +310,16 @@ export function PoliciesView() {
                   <th>Policy Number</th>
                   <th>Insurer</th>
                   <th>Product</th>
+                  <th>Customer</th>
                   <th>Coverage Period</th>
                   <th className="cw-num">Sum Insured</th>
+                  <th className="cw-num">Premium</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredPolicies.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="cw-empty-cell">
+                    <td colSpan={7} className="cw-empty-cell">
                       {loading
                         ? "Loading policies..."
                         : "No policies found in database."}
@@ -329,12 +338,14 @@ export function PoliciesView() {
                         <td className="cw-ref-cell">{policy.policy_number}</td>
                         <td>{policy.insurer}</td>
                         <td>{policy.product_name}</td>
+                        <td>{policy.customer_name ? `${policy.customer_name} · ${policy.customer_email || ""}` : "—"}</td>
                         <td>
                           {policy.start_date} → {policy.end_date}
                         </td>
                         <td className="cw-num">
                           {formatAmount(policy.sum_insured)}
                         </td>
+                        <td className="cw-num">{policy.premium_amount == null ? "—" : `₹${formatAmount(policy.premium_amount)}`}</td>
                       </tr>
                     );
                   })
@@ -371,6 +382,10 @@ export function PoliciesView() {
                   <dt>Product Name</dt>
                   <dd>{selectedPolicy.product_name}</dd>
                 </div>
+                {selectedPolicy.customer_name && <div><dt>Customer</dt><dd>{selectedPolicy.customer_name}</dd></div>}
+                {selectedPolicy.customer_email && <div><dt>Customer Email</dt><dd>{selectedPolicy.customer_email}</dd></div>}
+                {selectedPolicy.coverage_tier && <div><dt>Coverage Tier</dt><dd>{selectedPolicy.coverage_tier}</dd></div>}
+                {selectedPolicy.premium_amount != null && <div><dt>Premium Paid</dt><dd>₹{formatAmount(selectedPolicy.premium_amount)}</dd></div>}
                 <div>
                   <dt>Sum Insured</dt>
                   <dd>{formatAmount(selectedPolicy.sum_insured)}</dd>

@@ -107,7 +107,7 @@ async def get_current_user(request: Request) -> dict[str, Any]:
 
     payload = decode_access_token(token)
     role = str(payload.get("role", "")).strip().lower()
-    if role not in ("admin", "employee", "reviewer"):
+    if role not in ("admin", "employee", "reviewer", "merchant"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid or unrecognized user role.",

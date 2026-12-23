@@ -17,7 +17,7 @@ load_dotenv(Path(__file__).with_name(".env"))
 DEFAULT_SMTP_HOST = "smtp.gmail.com"
 DEFAULT_SMTP_PORT = 587
 DEFAULT_SMTP_FROM_NAME = "ClaimWise Operations"
-SMTP_TIMEOUT_SECONDS = 20.0
+SMTP_TIMEOUT_SECONDS = 45.0
 LOGO_PATH = Path(__file__).resolve().parent.parent / "logoclaimwise.png"
 
 DECISION_META: dict[str, dict[str, Any]] = {
@@ -195,15 +195,26 @@ def _send_smtp_sync(
     )
 
     context = ssl.create_default_context()
-    try:
-        with smtplib.SMTP(cfg["host"], cfg["port"], timeout=SMTP_TIMEOUT_SECONDS) as server:
-            server.ehlo()
-            server.starttls(context=context)
-            server.ehlo()
-            server.login(cfg["username"], cfg["password"])
-            server.send_message(msg)
-    except Exception as exc:
-        raise RuntimeError(_sanitize_smtp_error(exc)) from None
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            with smtplib.SMTP(cfg["host"], cfg["port"], timeout=SMTP_TIMEOUT_SECONDS) as server:
+                server.ehlo()
+                server.starttls(context=context)
+                server.ehlo()
+                server.login(cfg["username"], cfg["password"])
+                server.send_message(msg)
+            last_exc = None
+            break
+        except (OSError, TimeoutError, smtplib.SMTPServerDisconnected) as exc:
+            last_exc = exc
+            if attempt == 0:
+                continue
+        except Exception as exc:
+            raise RuntimeError(_sanitize_smtp_error(exc)) from None
+
+    if last_exc is not None:
+        raise RuntimeError(_sanitize_smtp_error(last_exc)) from None
 
     return {
         "provider": "gmail_smtp",

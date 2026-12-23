@@ -54,6 +54,7 @@ export function ReviewsWorkspace() {
     useState<AssessmentSummary | null>(null);
 
   const [comment, setComment] = useState("");
+  const [recipientEmail, setRecipientEmail] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [actionNotice, setActionNotice] = useState<{
     text: string;
@@ -191,6 +192,7 @@ export function ReviewsWorkspace() {
           body: JSON.stringify({
             final_decision: decision,
             comments: comment.trim() || null,
+            recipient_email: recipientEmail.trim() || null,
           }),
         }
       );
@@ -203,11 +205,26 @@ export function ReviewsWorkspace() {
         return;
       }
 
-      setActionNotice({
-        text: `Decision (${decision.replaceAll("_", " ").toUpperCase()}) saved to Supabase.`,
-        type: "success",
-      });
+      const notif = data.email_notification;
+      const decisionLabel = decision.replaceAll("_", " ").toUpperCase();
+      if (notif?.status === "sent") {
+        setActionNotice({
+          text: `Decision (${decisionLabel}) saved and email sent to ${notif.recipient_email} via Gmail SMTP.`,
+          type: "success",
+        });
+      } else if (notif?.status === "failed") {
+        setActionNotice({
+          text: `Decision (${decisionLabel}) saved, but email failed: ${notif.error || "SMTP error"}`,
+          type: "error",
+        });
+      } else {
+        setActionNotice({
+          text: `Decision (${decisionLabel}) saved. Email skipped: ${notif?.reason || "No linked customer email."}`,
+          type: "success",
+        });
+      }
       setComment("");
+      setRecipientEmail("");
       await loadClaims();
       await loadClaimContext(selectedClaim.id);
     } catch {
@@ -457,6 +474,19 @@ export function ReviewsWorkspace() {
                     ))}
                   </ul>
                 )}
+              </div>
+
+              <div className="cw-field">
+                <label htmlFor="review-recipient-email">
+                  Customer Notification Email (optional override if no inbound email is linked)
+                </label>
+                <input
+                  id="review-recipient-email"
+                  type="email"
+                  value={recipientEmail}
+                  onChange={(e) => setRecipientEmail(e.target.value)}
+                  placeholder="customer@example.com"
+                />
               </div>
 
               <div className="cw-field">

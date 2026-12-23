@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   BarChart3,
   CheckSquare,
+  CreditCard,
   ClipboardList,
   FileText,
   LayoutDashboard,
@@ -27,6 +28,7 @@ const NAV_ITEMS = [
     roles: ["admin", "employee"],
   },
   { href: "/policies", label: "Policies", icon: ShieldCheck, roles: ["admin", "employee"] },
+  { href: "/merchant", label: "Payment Review", icon: CreditCard, roles: ["admin", "merchant"] },
   { href: "/reviews", label: "Reviews", icon: CheckSquare, roles: ["admin", "reviewer"] },
   { href: "/communications", label: "Communications", icon: MessageSquare, roles: ["admin", "employee"] },
   { href: "/reports", label: "Reports", icon: BarChart3, roles: ["admin", "employee", "reviewer"] },

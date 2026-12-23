@@ -5,13 +5,15 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from auth import create_access_token
 from main import app
 from supabase_client import get_supabase_client
 
 
 def run_tests() -> int:
     supabase = get_supabase_client()
-    client = TestClient(app)
+    token = create_access_token({"id": "00000000-0000-0000-0000-000000000001", "email": "test-admin@claimwise.com", "full_name": "Synthetic Test Admin", "role": "admin"})
+    client = TestClient(app, headers={"Authorization": f"Bearer {token}"})
 
     suffix = uuid4().hex[:6].upper()
     test_policy_number = f"SYNTH-POL-{suffix}"
